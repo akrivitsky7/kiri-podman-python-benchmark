@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 r"""
 Kiri vs. Podman: Container Lifecycle and HTTP Service Benchmark
-Version 1.4.0 | JSON schema 3 | Python 3.10+
+Version 1.5.3 | JSON schema 3 | Python 3.10+
 Author: Anatoly S. Krivitsky, Ph.D.
 
 Run both engines on the same Linux VM for a controlled comparison.
@@ -68,7 +68,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from datetime import datetime, timezone
 from pathlib import Path
 
-BENCHMARK_VERSION = "1.4.0"
+BENCHMARK_VERSION = "1.5.3"
 SCHEMA_VERSION = 3
 IMAGE = "docker.io/library/alpine:3.22"
 DEFAULT_RUNS = 15
@@ -1238,7 +1238,7 @@ def compare_http_results(first, second, labels):
     print("HTTP requests use fresh connections; readiness includes CLI, port discovery and polling.")
 
 
-def main():
+def _core_main(argv=None):
     parser = argparse.ArgumentParser(description="Kiri vs. Podman lifecycle and HTTP service benchmark")
     parser.add_argument("--version", action="version", version=BENCHMARK_VERSION)
     parser.add_argument("--engine", choices=("kiri", "podman"))
@@ -1265,7 +1265,17 @@ def main():
                       help="Read-only audit of benchmark resources in both installed engines")
     mode.add_argument("--verify-only", action="store_true",
                       help="Verify engine identity and listing; no pull, timing or JSON output")
-    args = parser.parse_args()
+    parser.add_argument("--ignore-outliers", action="store_true",
+                        help="Filter A/B outliers; retain unchanged .raw.json alongside filtered output")
+    parser.add_argument("--outlier-factor", type=float, default=3.0,
+                        help="Median ratio threshold (>1; default 3)")
+    parser.add_argument("--max-outliers", type=int, default=2,
+                        help="Maximum exclusions per A/B test (default 2)")
+    parser.add_argument("--min-retained-pct", type=float, default=0,
+                        help="Minimum retained percentage, 0 disables (default 0)")
+    parser.add_argument("--filter-json", type=Path,
+                        help="Apply outlier policy to an existing JSON file")
+    args = parser.parse_args(argv)
     try:
         if args.compare:
             compare_results(*args.compare)
@@ -1300,5 +1310,333 @@ def main():
     return 0
 
 
+
+# Integrated filtering and comparison support (previously separate companions).
+import copy
+import io
+TESTS = ("ps", "run")
+from contextlib import redirect_stdout, redirect_stderr
+
+
+def _run_core_compare(raw_paths):
+    """Invoke the original comparison logic directly, not via another Python script."""
+    stdout, stderr = io.StringIO(), io.StringIO()
+    with redirect_stdout(stdout), redirect_stderr(stderr):
+        rc = _core_main(["--compare", *raw_paths])
+    return rc, stdout.getvalue(), stderr.getvalue()
+
+def filter_samples(values, factor=3.0, max_removed=2, min_retained_pct=0.0):
+    """Filter only isolated >=factor-fold deviations from the *raw median*.
+
+    Remove at most max_removed and ensure retention >= min_retained_pct.
+    If either restriction fails, flag the run as unstable and retain all samples.
+    Require at least three remaining values regardless of percentage.
+    The threshold is inclusive; both exceptionally slow and fast samples
+    are flagged. Never alter the input sequence.
+    """
+    samples = [float(x) for x in values]
+    if not samples or not all(math.isfinite(x) and x >= 0 for x in samples):
+        raise ValueError("Samples must be nonempty, finite, nonnegative numbers")
+    if factor <= 1 or not math.isfinite(factor):
+        raise ValueError("Outlier factor must be finite and greater than 1")
+    if isinstance(max_removed, bool) or not isinstance(max_removed, int) or max_removed < 0:
+        raise ValueError("Maximum excluded samples must be a nonnegative integer")
+    if (isinstance(min_retained_pct, bool) or
+            not isinstance(min_retained_pct, (int, float)) or
+            not math.isfinite(min_retained_pct) or
+            not 0 <= min_retained_pct <= 100):
+        raise ValueError("Minimum retained percentage must be between 0 and 100")
+    baseline = statistics.median(samples)
+    if baseline == 0.0:
+        # An all-zero (or mostly-zero) distribution is unsuitable for ratios.
+        return samples, [], "zero_median", baseline
+    candidates = [i for i, x in enumerate(samples)
+                  if x >= factor * baseline or x <= baseline / factor]
+    if not candidates:
+        return samples, [], "no_outliers", baseline
+    if len(candidates) > max_removed:
+        return samples, [], "unstable_too_many_outliers", baseline
+    if len(samples) - len(candidates) < 3:
+        return samples, [], "unstable_too_few_samples", baseline
+    if (len(samples) - len(candidates)) * 100 < min_retained_pct * len(samples):
+        return samples, [], "unstable_low_retention", baseline
+    excluded = set(candidates)
+    return ([x for i, x in enumerate(samples) if i not in excluded],
+            [{"run": i + 1, "value_ms": samples[i]} for i in candidates],
+            "filtered", baseline)
+
+
+def apply_filter(document, factor, max_removed, min_retained_pct=0.0):
+    output = copy.deepcopy(document)
+    if not isinstance(output.get("benchmarks"), dict):
+        raise ValueError("JSON does not contain a benchmarks object")
+    summaries = {}
+    for test in TESTS:
+        stats = output["benchmarks"].get(test)
+        if not isinstance(stats, dict) or not isinstance(stats.get("samples_ms"), list):
+            raise ValueError(f"Missing benchmarks.{test}.samples_ms: inspect JSON schema")
+        raw = stats["samples_ms"]
+        retained, removed, status, raw_median = filter_samples(raw, factor, max_removed, min_retained_pct)
+        # Existing keys are updated in place, preserving the core JSON schema.
+        stats["samples_ms"] = retained
+        stats["count"] = len(retained)
+        stats["minimum_ms"] = min(retained)
+        stats["maximum_ms"] = max(retained)
+        stats["mean_ms"] = statistics.mean(retained)
+        stats["median_ms"] = statistics.median(retained)
+        stats["stdev_ms"] = statistics.stdev(retained) if len(retained) > 1 else 0.0
+        summaries[test] = {
+            "status": status, "raw_count": len(raw), "retained_count": len(retained),
+            "raw_median_ms": raw_median, "removed": removed,
+        }
+    output["outlier_analysis"] = {
+        "implementation_version": BENCHMARK_VERSION,
+        "method": "two_sided_multiplicative_median_threshold",
+        "factor": factor,
+        "maximum_removed_per_test": max_removed,
+        "minimum_retained_pct": float(min_retained_pct),
+        "http_filtering": "disabled; HTTP data preserved without modification",
+        "tests": summaries,
+        "raw_samples_preserved_in": "sibling .raw.json file",
+    }
+    return output
+
+
+def parse_wrapper_args(argv):
+    p = argparse.ArgumentParser(add_help=False)
+    p.add_argument("--ignore-outliers", "--inbnore-outlines", action="store_true",
+                   dest="ignore_outliers")
+    p.add_argument("--outlier-factor", type=float, default=3.0)
+    p.add_argument("--max-outliers", type=int, default=2)
+    p.add_argument("--min-retained-pct", type=float, default=0.0,
+                   help="Minimum retained share (0-100); 0 disables percentage floor")
+    p.add_argument("--filter-json", type=Path, default=None,
+                   help="Filter an existing benchmark JSON without rerunning it")
+    known, passthrough = p.parse_known_args(argv)
+    return known, passthrough
+
+
+def option_value(argv, name):
+    hits = [i for i, arg in enumerate(argv) if arg == name or arg.startswith(name + "=")]
+    if not hits:
+        return None
+    index = hits[-1]
+    if argv[index].startswith(name + "="):
+        return argv[index].split("=", 1)[1]
+    if index + 1 >= len(argv):
+        raise ValueError(f"Missing value for {name}")
+    return argv[index + 1]
+
+
+def replace_option(argv, name, value):
+    result = argv[:]
+    for i, arg in enumerate(result):
+        if arg == name:
+            if i + 1 >= len(result):
+                raise ValueError(f"Missing value for {name}")
+            result[i + 1] = str(value)
+            return result
+        if arg.startswith(name + "="):
+            result[i] = f"{name}={value}"
+            return result
+    return result + [name, str(value)]
+
+
+
+
+def _raw_sibling(path):
+    """Locate the unmodified companion output without guessing other paths."""
+    return path.with_name(path.stem + ".raw" + path.suffix)
+
+
+def _load_verified_pair(path):
+    """Require exact reproducibility of filtered A/B from sibling raw JSON.
+
+    All other fields (including Test C and benchmark configuration) must be
+    unchanged. This also verifies the filtering metadata and retained counts.
+    """
+    raw_path = _raw_sibling(path)
+    if not raw_path.is_file():
+        raise ValueError(f"Missing original measurements: {raw_path}")
+    with path.open(encoding="utf-8") as fh:
+        filtered = json.load(fh)
+    with raw_path.open(encoding="utf-8") as fh:
+        original = json.load(fh)
+    meta = filtered.get("outlier_analysis")
+    if not isinstance(meta, dict):
+        raise ValueError(f"Missing filtering metadata: {path}")
+    factor = meta.get("factor")
+    max_removed = meta.get("maximum_removed_per_test")
+    if (not isinstance(factor, (float, int)) or isinstance(factor, bool)
+            or not math.isfinite(factor) or factor <= 1
+            or not isinstance(max_removed, int) or isinstance(max_removed, bool)
+            or max_removed < 0):
+        raise ValueError(f"Invalid filter settings in {path}")
+    min_pct = meta.get("minimum_retained_pct", 0.0)
+    if (isinstance(min_pct, bool) or not isinstance(min_pct, (int, float)) or
+            not math.isfinite(min_pct) or not 0 <= min_pct <= 100):
+        raise ValueError(f"Invalid minimum retained percentage in {path}")
+    expected = apply_filter(original, factor, max_removed, min_pct)
+    # v1.5.0/v1.5.1 did not record the new, opt-in percentage setting.
+    if "minimum_retained_pct" not in meta:
+        expected["outlier_analysis"].pop("minimum_retained_pct")
+    # Historical v1.5.0 outputs must remain valid; version in metadata is
+    # inherited from the saved filtering process, not today's software.
+    expected["outlier_analysis"]["implementation_version"] = meta.get("implementation_version")
+    # Retrospective --filter-json may use a different provenance label.
+    expected["outlier_analysis"]["raw_samples_preserved_in"] = meta.get("raw_samples_preserved_in")
+    if filtered != expected:
+        raise ValueError(f"Filtered JSON or outlier metadata disagrees with raw measurements: {path}")
+    return filtered, raw_path
+
+
+def _filtered_compare(args):
+    """Use the original core to validate and report Test C on unmodified raw
+    documents, and report filtered Test A/B without violating core's raw
+    sample-count invariants. Neither file is modified or benchmarked again.
+    """
+    position = args.index("--compare")
+    paths = [Path(x) for x in args[position + 1:]]
+    if position or len(paths) != 2:
+        raise ValueError("Filtered comparison usage: --compare FILTERED_KIRI.json FILTERED_PODMAN.json")
+    documents, originals = [], []
+    for path in paths:
+        doc, raw_path = _load_verified_pair(path)
+        documents.append(doc)
+        originals.append(raw_path)
+    # Both engines must use one identical filtering policy; retained counts
+    # may differ naturally and are NOT a comparison constraint.
+    policies = [(d["outlier_analysis"]["factor"],
+                 d["outlier_analysis"]["maximum_removed_per_test"],
+                 d["outlier_analysis"].get("minimum_retained_pct", 0.0))
+                for d in documents]
+    if policies[0] != policies[1]:
+        raise ValueError("Filtering policies differ between compared results")
+    # The core enforces original test setup, engine and Test C eligibility.
+    returncode, raw_stdout, raw_stderr = _run_core_compare([str(x) for x in originals])
+    if returncode:
+        if raw_stdout:
+            print(raw_stdout, end="")
+        if raw_stderr:
+            print(raw_stderr, end="", file=sys.stderr)
+        return returncode
+    anchor = "TEST C: HTTP SERVICE AND NAME ROUTING"
+    if anchor not in raw_stdout:
+        raise ValueError("Core comparison did not provide the expected Test C report; cannot preserve its comparability rules")
+    print("KIRI vs PODMAN BENCHMARK COMPARISON — filtered A/B (v1.5.3)")
+    print("The integrated comparator validated both unchanged raw documents and Test C.")
+    factor, maximum, minimum = policies[0]
+    print(f"Filtering: factor={factor:g}; max exclusions={maximum}; minimum retained={minimum:g}%")
+    for name, doc in zip(("First", "Second"), documents):
+        print(f"  {name}: {doc.get('engine', doc.get('engine_name', 'engine'))}")
+    print("\nOperation                     First (ms)   Second (ms)  Difference")
+    for key, label in (("ps", "Container listing"), ("run", "Container execution")):
+        left, right = (doc["benchmarks"][key]["median_ms"] for doc in documents)
+        if not all(isinstance(v, (int, float)) and math.isfinite(v) and v >= 0 for v in (left, right)):
+            raise ValueError(f"Invalid filtered {key} median")
+        percent = (left / right - 1) * 100 if right else float("nan")
+        print(f"{label:<29} {left:>10.3f}   {right:>10.3f}   {percent:>+8.1f}%")
+        if left != right and min(left, right) > 0:
+            print(f"  Faster: {'first' if left < right else 'second'} ({max(left, right)/min(left, right):.2f}x)")
+        elif left == right:
+            print("  Equal medians")
+        for title, doc in (("first", documents[0]), ("second", documents[1])):
+            info = doc["outlier_analysis"]["tests"][key]
+            print(f"  {title}: {info['retained_count']}/{info['raw_count']} retained; {info['status']}")
+    print("\nTimes are milliseconds; difference is relative to the second result.")
+    print("Tests A/B are end-to-end CLI measurements, not isolated engine timings.")
+    print("\n" + anchor + raw_stdout.split(anchor, 1)[1], end="")
+    return 0
+
+
+def main(argv=None):
+    opts, args = parse_wrapper_args(sys.argv[1:] if argv is None else argv)
+    if "--version" in args:
+        print(f"Kiri vs. Podman Benchmark {BENCHMARK_VERSION}")
+        return 0
+    if "--compare" in args:
+        # Legacy comparison stays delegated to the original core.
+        paths = [Path(x) for x in args[args.index("--compare") + 1:]]
+        if len(paths) == 2 and all(p.is_file() for p in paths):
+            docs = []
+            for path in paths:
+                with path.open(encoding="utf-8") as fh:
+                    docs.append(json.load(fh))
+            if all(isinstance(doc.get("outlier_analysis"), dict) for doc in docs):
+                return _filtered_compare(args)
+            if any("outlier_analysis" in doc for doc in docs):
+                raise ValueError("Do not mix filtered and unfiltered JSON documents")
+        return _core_main(args)
+    if opts.outlier_factor <= 1 or not math.isfinite(opts.outlier_factor):
+        raise ValueError("--outlier-factor must be finite and greater than 1")
+    if opts.max_outliers < 0:
+        raise ValueError("--max-outliers must be nonnegative")
+    if not math.isfinite(opts.min_retained_pct) or not 0 <= opts.min_retained_pct <= 100:
+        raise ValueError("--min-retained-pct must be between 0 and 100")
+    if opts.filter_json is not None:
+        output = option_value(args, "--output")
+        if not output:
+            raise ValueError("--filter-json requires --output for a NEW JSON file")
+        target = Path(output)
+        if target.resolve() == opts.filter_json.resolve():
+            raise ValueError("Refusing to overwrite original raw measurements")
+        overwrite = "--overwrite" in args
+        if target.exists() and not overwrite:
+            raise FileExistsError(f"Output exists: {target}")
+        with opts.filter_json.open(encoding="utf-8") as stream:
+            source = json.load(stream)
+        processed = apply_filter(source, opts.outlier_factor, opts.max_outliers, opts.min_retained_pct)
+        processed["outlier_analysis"]["raw_samples_preserved_in"] = str(opts.filter_json)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("w" if overwrite else "x", encoding="utf-8") as stream:
+            json.dump(processed, stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
+        print(f"Filtered JSON: {target}; original unchanged: {opts.filter_json}")
+        for key, info in processed["outlier_analysis"]["tests"].items():
+            print(f"  {key}: {info['status']}; removed {info['removed']}")
+        return 0
+    if not opts.ignore_outliers:
+        return _core_main(args)
+    # Nonbenchmark operations do not need postprocessing.
+    if any(x in args for x in ("--audit-only", "--prepare-only", "--verify-only", "--help")):
+        return _core_main(args)
+    output = option_value(args, "--output")
+    if not output:
+        raise ValueError("With --ignore-outliers, specify --output explicitly")
+    target = Path(output)
+    raw = target.with_name(target.stem + ".raw" + target.suffix)
+    if target.resolve() == raw.resolve():
+        raise ValueError("Filtered output cannot coincide with raw output")
+    overwrite = "--overwrite" in args
+    if not overwrite and (target.exists() or raw.exists()):
+        raise FileExistsError("Output exists; choose fresh filenames (or --overwrite).")
+    modified = replace_option(args, "--output", str(raw))
+    print(f"[v{BENCHMARK_VERSION}] Original measurements -> {raw}", flush=True)
+    rc = _core_main(modified)
+    if rc:
+        print("Benchmark failed; no filtered JSON generated.", file=sys.stderr)
+        return rc
+    with raw.open(encoding="utf-8") as handle:
+        document = json.load(handle)
+    filtered = apply_filter(document, opts.outlier_factor, opts.max_outliers, opts.min_retained_pct)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("w" if overwrite else "x", encoding="utf-8") as handle:
+        json.dump(filtered, handle, ensure_ascii=False, indent=2)
+        handle.write("\n")
+    print(f"\n[v{BENCHMARK_VERSION}] Filtered comparison-ready JSON -> {target}")
+    print(f"[v{BENCHMARK_VERSION}] Complete, unchanged benchmark output -> {raw}")
+    for test, summary in filtered["outlier_analysis"]["tests"].items():
+        print(f"  {test}: {summary['status']}; "
+              f"excluded {len(summary['removed'])}/{summary['raw_count']}")
+        for item in summary["removed"]:
+            print(f"    excluded run {item['run']}: {item['value_ms']:.3f} ms")
+    return 0
+
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, json.JSONDecodeError) as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        sys.exit(2)
